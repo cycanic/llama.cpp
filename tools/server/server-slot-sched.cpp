@@ -107,25 +107,27 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    // remove any cached prompts that are fully contained in the current prompt
-    for (auto it = states.begin(); it != states.end();) {
-        const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
+    // cached prompts fully contained in the current prompt are removed after the allocation succeeds, so they are kept if it fails
+    const auto is_obsolete = [&](const server_prompt_cache_state & st) {
+        return st.prompt.tokens.get_common_prefix(prompt.tokens) == st.prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora);
+    };
 
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
-            SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
-
-            it = states.erase(it);
-        } else {
-            ++it;
+    size_t obsolete_size = 0;
+    for (const auto & st : states) {
+        if (is_obsolete(st)) {
+            obsolete_size += st.size();
         }
     }
 
     if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        // make room before allocating the new vectors, the obsolete prompts count as free
+        while (!states.empty() && size() - obsolete_size + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
+            if (is_obsolete(states.front())) {
+                obsolete_size -= states.front().size();
+            }
             states.pop_front();
         }
     }
@@ -140,13 +142,30 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
-        limit_size = std::max<size_t>(1, 0.4*size());
+        // free memory, but keep the obsolete prompts: the next request will likely continue from them
+        const size_t size_tgt = 0.4*size();
+        for (auto it = states.begin(); it != states.end() && size() > size_tgt;) {
+            if (is_obsolete(*it)) {
+                ++it;
+                continue;
+            }
 
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+            SRV_WRN(" - freeing memory, removing cached prompt (size = %.3f MiB)\n", it->size() / (1024.0 * 1024.0));
 
-        update();
+            it = states.erase(it);
+        }
 
         return nullptr;
+    }
+
+    for (auto it = states.begin(); it != states.end();) {
+        if (is_obsolete(*it)) {
+            SRV_TRC(" - removing obsolete cached prompt with length %d\n", it->prompt.n_tokens());
+
+            it = states.erase(it);
+        } else {
+            ++it;
+        }
     }
 
     states.push_back({
