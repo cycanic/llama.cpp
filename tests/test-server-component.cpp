@@ -408,6 +408,40 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_prompt_cache_alloc(testing & t) {
+    auto make_prompt = [](const llama_tokens & tokens) {
+        server_prompt res;
+        res.tokens = server_tokens(tokens, false);
+        return res;
+    };
+
+    server_prompt_cache cache(0, 0);
+
+    auto has = [&](const llama_tokens & tokens) {
+        for (const auto & st : cache.states) {
+            if (st.prompt.tokens.get_tokens() == tokens) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // a prefix of the next prompt (100 B) and a newer unrelated prompt (50 B)
+    t.assert_true("alloc prefix",    cache.alloc(make_prompt({1, 2, 3}), 100, 0) != nullptr);
+    t.assert_true("alloc unrelated", cache.alloc(make_prompt({9, 9, 9}),  50, 0) != nullptr);
+
+    // the state of the next prompt cannot be allocated: memory is freed, but the prefix is kept
+    t.assert_true("alloc fails", cache.alloc(make_prompt({1, 2, 3, 4, 5}), size_t(1) << 60, 0) == nullptr);
+    t.assert_true("prefix kept",      has({1, 2, 3}));
+    t.assert_true("unrelated freed", !has({9, 9, 9}));
+    t.assert_equal("limit unchanged", (size_t) 0, cache.limit_size);
+
+    // the cache is still usable, and a successful allocation replaces the prefix
+    t.assert_true("alloc other",    cache.alloc(make_prompt({7, 7}), 200, 0) != nullptr);
+    t.assert_true("alloc succeeds", cache.alloc(make_prompt({1, 2, 3, 4, 5}), 100, 0) != nullptr);
+    t.assert_true("prefix replaced", !has({1, 2, 3}) && has({1, 2, 3, 4, 5}) && has({7, 7}));
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -986,6 +1020,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_prompt_cache_alloc", test_server_prompt_cache_alloc);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
